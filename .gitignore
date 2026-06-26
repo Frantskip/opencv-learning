@@ -1,0 +1,12 @@
+# 大文件
+test.mp4
+
+# IDE 配置
+.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*.ipynb_checkpoints/
+.venv/
+venv/

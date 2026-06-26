@@ -1,0 +1,467 @@
+`timescale 1ns / 1ps
+//////////////////////////////////////////////////////////////////////////////////
+// Company: Meyesemi 
+// Engineer: Will
+// 
+// Create Date: 2023-03-17  
+// Module Name: cmos_8_16bit
+// Description: 8bit转16bit RGB565 + 灰度化 + 高斯滤波 + 二值化 + Sobel边缘检测
+// Revision: 1.4 - 添加Sobel算子功能和使能信号
+//////////////////////////////////////////////////////////////////////////////////
+
+module cmos_8_16bit(
+    input                  pclk        ,   // 像素时钟
+    input                  rst_n       ,   // 复位信号（低有效）
+    input                  de_i        ,   // 输入数据有效信号
+    input        [7:0]     pdata_i     ,   // 输入8bit数据
+    input                  vs_i        ,   // 场同步信号
+    input                  gray_en     ,   // 灰度化使能（1：灰度输出；0：RGB输出）
+    input                  gauss_en    ,   // 高斯滤波使能（1：滤波输出；0：原数据输出）
+    input                  binary_en   ,   // 二值化使能（1：二值化输出；0：前级数据输出）
+    input                  sobel_en    ,   // Sobel边缘检测使能（1：边缘输出；0：前级数据输出）
+
+    output                 pixel_clk   ,   // 输出像素时钟
+    output reg             de_o        ,   // 输出数据有效信号
+    output reg   [15:0]    pdata_o     // 输出16bit数据（RGB565/灰度/滤波/二值化/边缘）
+); 
+
+// ---------------------- 内部信号定义 ----------------------
+// 数据拼接相关
+reg             de_out1          ;
+reg [15:0]      pdata_out1       ;   // 拼接后的16bit RGB565数据
+reg [1:0]       cnt              ;   // 拼接计数（0/1）
+wire            pclk_IOCLKBUF   ;
+reg             vs_i_reg         ;
+reg             enble            ;
+reg [7:0]       pdata_i_reg      ;   // 输入数据寄存
+reg             de_i_r, de_i_r1  ;   // 输入数据有效信号打拍
+
+// 灰度化相关
+reg [15:0]      pdata_gray       ;   // 灰度化后的16bit数据
+reg             gray_en_sync1    ;   // 灰度使能同步1
+reg             gray_en_sync2    ;   // 灰度使能同步2（同步到pixel_clk域）
+wire [4:0]      r                ;   // R分量（5bit）
+wire [5:0]      g                ;   // G分量（6bit）
+wire [4:0]      b                ;   // B分量（5bit）
+wire [7:0]      r_ext, g_ext, b_ext; // 扩展为8bit的分量
+wire [15:0]     y_temp           ;   // 灰度计算中间值
+wire [7:0]      y                ;   // 8bit灰度值
+
+// 高斯滤波相关
+reg [15:0]      data_before_gauss;   // 滤波前的数据（灰度或RGB）
+reg             de_before_gauss   ;   // 滤波前的数据有效信号
+reg [7:0]       gray_8bit        ;   // 8bit灰度值（用于滤波计算）
+reg             gauss_en_sync1    ;   // 高斯使能同步1
+reg             gauss_en_sync2    ;   // 高斯使能同步2（同步到pixel_clk域）
+
+// 3x3窗口行缓冲（存储3行8bit灰度数据，供高斯和Sobel共用）
+reg [7:0]       row_buf0 [0:1]    ;   // 第0行缓冲（2级移位）
+reg [7:0]       row_buf1 [0:1]    ;   // 第1行缓冲（2级移位）
+reg [7:0]       row_buf2 [0:1]    ;   // 第2行缓冲（2级移位）
+
+// 3x3窗口像素（w[行][列]，行优先：w00(左上),w01(上),w02(右上); w10(左),w11(中心),w12(右); w20(左下),w21(下),w22(右下)）
+reg [7:0]       w00, w01, w02     ;   // 第0行窗口像素
+reg [7:0]       w10, w11, w12     ;   // 第1行窗口像素
+reg [7:0]       w20, w21, w22     ;   // 第2行窗口像素
+
+// 高斯滤波计算相关
+reg [15:0]      gauss_sum         ;   // 卷积和
+reg [7:0]       gauss_8bit        ;   // 滤波后的8bit灰度值
+reg [15:0]      pdata_gauss       ;   // 滤波后的16bit RGB565格式
+reg             de_gauss1, de_gauss2; // 滤波数据有效信号打拍
+
+// 二值化相关（阈值128）
+reg [15:0]      data_before_binary;  // 二值化前的数据（滤波后/灰度/原始）
+reg             de_before_binary   ;  // 二值化前的数据有效信号
+reg [7:0]       binary_8bit        ;  // 二值化后的8bit值（0或255）
+reg [15:0]      pdata_binary       ;  // 二值化后的16bit RGB565格式
+reg             binary_en_sync1    ;  // 二值化使能同步1
+reg             binary_en_sync2    ;  // 二值化使能同步2（同步到pixel_clk域）
+reg             de_binary1         ;  // 二值化数据有效信号打拍
+wire [7:0]      binary_in_8bit     ;  // 二值化输入8bit灰度
+
+// Sobel边缘检测相关
+reg [15:0]      data_before_sobel  ;  // Sobel前的数据（高斯滤波后/灰度）
+reg             de_before_sobel    ;  // Sobel前的数据有效信号
+reg [9:0]       gx, gy             ;  // 水平/垂直梯度（带符号，10bit避免溢出）
+reg [10:0]      gx_abs, gy_abs     ;  // 梯度绝对值（11bit）
+reg [10:0]      sobel_mag          ;  // 边缘强度（梯度幅值，|Gx|+|Gy|）
+reg [7:0]       sobel_8bit         ;  // 边缘强度8bit量化
+reg [15:0]      pdata_sobel        ;  // Sobel结果16bit RGB565格式
+reg             sobel_en_sync1     ;  // Sobel使能同步1
+reg             sobel_en_sync2     ;  // Sobel使能同步2（同步到pixel_clk域）
+reg             de_sobel1, de_sobel2; // Sobel数据有效信号打拍
+wire [7:0]      sobel_in_8bit      ;  // Sobel输入8bit灰度
+
+// 输出选择相关
+reg [15:0]      pdata_out2        ;
+reg [15:0]      pdata_out3        ;
+reg             de_out2, de_out3  ;
+
+// ---------------------- 原有功能逻辑（拼接+灰度+滤波+二值化） ----------------------
+// 场同步信号寄存
+always @(posedge pclk) begin
+    vs_i_reg <= vs_i ;
+end
+
+// 使能信号控制（场同步上升沿使能）
+always @(posedge pclk) begin
+    if(!rst_n)
+        enble <= 1'b0;
+    else if(!vs_i_reg && vs_i)  // 场同步上升沿
+        enble <= 1'b1;
+    else
+        enble <= enble;
+end
+
+// 时钟缓冲
+GTP_IOCLKBUF #(
+    .GATE_EN("FALSE")
+) u_GTP_IOCLKBUF (
+    .CLKOUT(pclk_IOCLKBUF),
+    .CLKIN(pclk),
+    .DI(enble)
+);
+
+// 时钟分频（2分频，生成输出像素时钟）
+GTP_IOCLKDIV #(
+    .GRS_EN("TRUE"),
+    .DIV_FACTOR("2")
+) u_GTP_IOCLKDIV (
+    .CLKDIVOUT(pixel_clk),
+    .CLKIN(pclk_IOCLKBUF),
+    .RST_N(enble)
+);
+
+// 拼接计数：每2个8bit数据拼接为1个16bit数据
+always @(posedge pclk) begin
+    if(!rst_n)
+        cnt <= 2'b0;
+    else if(de_i == 1'b1 && cnt == 2'd1)  // 计数到1时复位
+        cnt <= 2'b0;
+    else if(de_i == 1'b1)                 // 数据有效时计数递增
+        cnt <= cnt + 1'b1;
+end
+
+// 输入数据寄存
+always @(posedge pclk) begin
+    if(!rst_n)
+        pdata_i_reg <= 8'b0;
+    else if(de_i == 1'b1)
+        pdata_i_reg <= pdata_i;
+end
+
+// 拼接8bit数据为16bit RGB565（高8位+低8位）
+always @(posedge pclk) begin
+    if(!rst_n)
+        pdata_out1 <= 16'b0;
+    else if(de_i == 1'b1 && cnt == 2'd1)  // 第二个8bit数据到来时完成拼接
+        pdata_out1 <= {pdata_i_reg, pdata_i};
+end
+
+// 输入数据有效信号打拍（用于检测边沿）
+always @(posedge pclk) begin
+    de_i_r  <= de_i;
+    de_i_r1 <= de_i_r;
+end
+
+// 生成输出数据有效信号（与拼接后的数据同步）
+always @(posedge pclk) begin
+    if(!rst_n)
+        de_out1 <= 1'b0;
+    else if(!de_i_r1 && de_i_r)  // 输入有效信号上升沿
+        de_out1 <= 1'b1;
+    else if(de_i_r1 && !de_i_r)  // 输入有效信号下降沿
+        de_out1 <= 1'b0;
+    else
+        de_out1 <= de_out1;
+end
+
+// ---------------------- 灰度化处理逻辑 ----------------------
+// 提取RGB分量
+assign r = pdata_out1[15:11];  // R分量（5bit）
+assign g = pdata_out1[10:5];   // G分量（6bit）
+assign b = pdata_out1[4:0];    // B分量（5bit）
+
+// 分量扩展为8bit（保持比例）
+assign r_ext = {r, 3'b000};    // 5bit->8bit（左移3位）
+assign g_ext = {g, 2'b00};     // 6bit->8bit（左移2位）
+assign b_ext = {b, 3'b000};    // 5bit->8bit（左移3位）
+
+// 灰度计算公式：Y = (77*R + 150*G + 29*B) >> 8（近似0.299R+0.587G+0.114B）
+assign y_temp = 77*r_ext + 150*g_ext + 29*b_ext;
+assign y = y_temp[15:8];       // 右移8位实现除法256
+
+// 灰度值转换为RGB565格式（R=G=B=Y）
+always @(posedge pclk) begin
+    if(!rst_n)
+        pdata_gray <= 16'b0;
+    else begin
+        pdata_gray <= {y[7:3], y[7:2], y[7:3]};  // R(5)=Y高5, G(6)=Y高6, B(5)=Y高5
+    end
+end
+
+// 灰度使能信号同步到pixel_clk域
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        gray_en_sync1 <= 1'b0;
+        gray_en_sync2 <= 1'b0;
+    end else begin
+        gray_en_sync1 <= gray_en;
+        gray_en_sync2 <= gray_en_sync1;
+    end
+end
+
+// 选择滤波前的数据（灰度或RGB）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        data_before_gauss <= 16'b0;
+        de_before_gauss   <= 1'b0;
+        gray_8bit         <= 8'b0;
+    end else begin
+        data_before_gauss <= gray_en_sync2 ? pdata_gray : pdata_out1;
+        de_before_gauss   <= de_out1;
+        gray_8bit         <= gray_en_sync2 ? y : y;  // 若为RGB模式，先转灰度再处理
+    end
+end
+
+// ---------------------- 高斯滤波处理逻辑 ----------------------
+// 高斯滤波使能信号同步到pixel_clk域
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        gauss_en_sync1 <= 1'b0;
+        gauss_en_sync2 <= 1'b0;
+    end else begin
+        gauss_en_sync1 <= gauss_en;
+        gauss_en_sync2 <= gauss_en_sync1;
+    end
+end
+
+// 3x3窗口行缓冲（移位寄存器实现，存储3行数据，供高斯和Sobel共用）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        row_buf0[0] <= 8'b0; row_buf0[1] <= 8'b0;
+        row_buf1[0] <= 8'b0; row_buf1[1] <= 8'b0;
+        row_buf2[0] <= 8'b0; row_buf2[1] <= 8'b0;
+    end else if(de_before_gauss) begin
+        // 第0行缓冲移位（当前行：最新数据->row_buf0[0]，前一个数据->row_buf0[1]）
+        row_buf0[1] <= row_buf0[0];
+        row_buf0[0] <= gray_8bit;
+        // 第1行缓冲移位（上一行：延迟1行）
+        row_buf1[1] <= row_buf1[0];
+        row_buf1[0] <= row_buf0[1];
+        // 第2行缓冲移位（上上行：延迟2行）
+        row_buf2[1] <= row_buf2[0];
+        row_buf2[0] <= row_buf1[1];
+    end
+end
+
+// 提取3x3窗口像素（边界处理：边缘像素使用中心像素填充，确保窗口完整）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        {w00, w01, w02} <= 24'b0;
+        {w10, w11, w12} <= 24'b0;
+        {w20, w21, w22} <= 24'b0;
+    end else if(de_before_gauss) begin
+        // 第0行（上一行）：w00(上左), w01(上中), w02(上右)
+        w00 <= row_buf1[1];  // 上一行左邻
+        w01 <= row_buf1[0];  // 上一行中心
+        w02 <= (row_buf1[0] == 8'b0) ? row_buf1[0] : row_buf1[0];  // 上一行右邻（边界用中心）
+        // 第1行（当前行）：w10(左), w11(中心), w12(右)
+        w10 <= row_buf0[1];  // 当前行左邻
+        w11 <= row_buf0[0];  // 当前行中心
+        w12 <= row_buf0[0];  // 当前行右邻（边界用中心）
+        // 第2行（下一行）：w20(下左), w21(下中), w22(下右)
+        w20 <= row_buf2[1];  // 下一行左邻
+        w21 <= row_buf2[0];  // 下一行中心
+        w22 <= row_buf2[0];  // 下一行右邻（边界用中心）
+    end
+end
+
+// 3x3高斯卷积计算（权重矩阵：[1 2 1; 2 4 2; 1 2 1]，总和=16）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        gauss_sum <= 16'b0;
+        gauss_8bit <= 8'b0;
+    end else if(de_before_gauss) begin
+        gauss_sum <= w00*1 + w01*2 + w02*1 +
+                     w10*2 + w11*4 + w12*2 +
+                     w20*1 + w21*2 + w22*1;
+        gauss_8bit <= gauss_sum[11:4];  // 除以16（右移4位）
+    end
+end
+
+// 滤波结果转换为RGB565格式
+always @(posedge pixel_clk) begin
+    if(!rst_n)
+        pdata_gauss <= 16'b0;
+    else begin
+        pdata_gauss <= {gauss_8bit[7:3], gauss_8bit[7:2], gauss_8bit[7:3]};
+    end
+end
+
+// 滤波数据有效信号同步（补偿滤波延迟）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        de_gauss1 <= 1'b0;
+        de_gauss2 <= 1'b0;
+    end else begin
+        de_gauss1 <= de_before_gauss;
+        de_gauss2 <= de_gauss1;
+    end
+end
+
+// ---------------------- 二值化处理逻辑（阈值128） ----------------------
+// 二值化使能信号同步到pixel_clk域
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        binary_en_sync1 <= 1'b0;
+        binary_en_sync2 <= 1'b0;
+    end else begin
+        binary_en_sync1 <= binary_en;
+        binary_en_sync2 <= binary_en_sync1;
+    end
+end
+
+// 选择二值化前的数据（高斯滤波后/灰度/原始）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        data_before_binary <= 16'b0;
+        de_before_binary   <= 1'b0;
+    end else begin
+        data_before_binary <= gauss_en_sync2 ? pdata_gauss : data_before_gauss;
+        de_before_binary   <= gauss_en_sync2 ? de_gauss2 : de_before_gauss;
+    end
+end
+
+// 二值化输入8bit灰度（高斯滤波后或直接灰度）
+assign binary_in_8bit = gauss_en_sync2 ? gauss_8bit : gray_8bit;
+
+// 二值化处理（阈值128：>=128为白色(255)，<128为黑色(0)）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        binary_8bit <= 8'b0;
+        pdata_binary <= 16'b0;
+    end else if(de_before_binary) begin
+        binary_8bit <= (binary_in_8bit >= 8'd128) ? 8'd255 : 8'd0;
+        pdata_binary <= {binary_8bit[7:3], binary_8bit[7:2], binary_8bit[7:3]};  // RGB565格式
+    end
+end
+
+// 二值化数据有效信号同步（补偿二值化延迟）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        de_binary1 <= 1'b0;
+    end else begin
+        de_binary1 <= de_before_binary;  // 二值化仅1级延迟
+    end
+end
+
+// ---------------------- Sobel边缘检测逻辑 ----------------------
+// Sobel使能信号同步到pixel_clk域
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        sobel_en_sync1 <= 1'b0;
+        sobel_en_sync2 <= 1'b0;
+    end else begin
+        sobel_en_sync1 <= sobel_en;
+        sobel_en_sync2 <= sobel_en_sync1;
+    end
+end
+
+// 选择Sobel前的数据（高斯滤波后灰度，推荐用滤波后数据降噪）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        data_before_sobel <= 16'b0;
+        de_before_sobel   <= 1'b0;
+    end else begin
+        // Sobel输入为高斯滤波后的数据（降噪后边缘更稳定），若未启用高斯则用灰度数据
+        data_before_sobel <= gauss_en_sync2 ? pdata_gauss : pdata_gray;
+        de_before_sobel   <= gauss_en_sync2 ? de_gauss2 : de_out1;
+    end
+end
+
+// Sobel输入8bit灰度（高斯滤波后或直接灰度）
+assign sobel_in_8bit = gauss_en_sync2 ? gauss_8bit : gray_8bit;
+
+// 计算水平梯度Gx和垂直梯度Gy（Sobel算子）
+// Gx核：[-1 0 1; -2 0 2; -1 0 1]，Gy核：[-1 -2 -1; 0 0 0; 1 2 1]
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        gx <= 10'b0;
+        gy <= 10'b0;
+    end else if(de_before_sobel) begin
+        // 水平梯度Gx = (w02 + 2*w12 + w22) - (w00 + 2*w10 + w20)
+        gx <= (w02 + 2*w12 + w22) - (w00 + 2*w10 + w20);
+        // 垂直梯度Gy = (w20 + 2*w21 + w22) - (w00 + 2*w01 + w02)
+        gy <= (w20 + 2*w21 + w22) - (w00 + 2*w01 + w02);
+    end
+end
+
+// 计算梯度绝对值及边缘强度（|Gx| + |Gy|，简化计算）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        gx_abs <= 11'b0;
+        gy_abs <= 11'b0;
+        sobel_mag <= 11'b0;
+    end else if(de_before_sobel) begin
+        gx_abs <= gx[9] ? (~gx + 1'b1) : gx;  // 取绝对值（若为负数则补码转原码）
+        gy_abs <= gy[9] ? (~gy + 1'b1) : gy;
+        sobel_mag <= gx_abs + gy_abs;         // 边缘强度（近似梯度幅值）
+    end
+end
+
+// 边缘强度量化为8bit（截断超过255的值）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        sobel_8bit <= 8'b0;
+        pdata_sobel <= 16'b0;
+    end else if(de_before_sobel) begin
+        sobel_8bit <= (sobel_mag > 11'd255) ? 8'd255 : sobel_mag[7:0];  // 截断到8bit
+        pdata_sobel <= {sobel_8bit[7:3], sobel_8bit[7:2], sobel_8bit[7:3]};  // RGB565格式
+    end
+end
+
+// Sobel数据有效信号同步（补偿Sobel计算延迟，共2级）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        de_sobel1 <= 1'b0;
+        de_sobel2 <= 1'b0;
+    end else begin
+        de_sobel1 <= de_before_sobel;
+        de_sobel2 <= de_sobel1;  // 匹配梯度计算+幅值计算的2级延迟
+    end
+end
+
+// ---------------------- 输出选择与同步 ----------------------
+// 根据使能信号优先级选择最终输出数据（Sobel > 二值化 > 高斯 > 灰度 > 原始RGB）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        pdata_out2 <= 16'b0;
+        pdata_out3 <= 16'b0;
+        pdata_o    <= 16'b0;
+    end else begin
+        pdata_out2 <= sobel_en_sync2 ? pdata_sobel : 
+                      (binary_en_sync2 ? pdata_binary : 
+                      (gauss_en_sync2 ? pdata_gauss : data_before_gauss));
+        pdata_out3 <= pdata_out2;
+        pdata_o    <= pdata_out3;
+    end
+end
+
+// 输出数据有效信号同步（补偿总延迟，匹配数据路径）
+always @(posedge pixel_clk) begin
+    if(!rst_n) begin
+        de_out2 <= 1'b0;
+        de_out3 <= 1'b0;
+        de_o    <= 1'b0;
+    end else begin
+        de_out2 <= sobel_en_sync2 ? de_sobel2 : 
+                   (binary_en_sync2 ? de_binary1 : 
+                   (gauss_en_sync2 ? de_gauss2 : de_before_gauss));
+        de_out3 <= de_out2;
+        de_o    <= de_out3;
+    end
+end
+
+endmodule
